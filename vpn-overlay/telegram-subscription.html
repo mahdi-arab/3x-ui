@@ -1,0 +1,57 @@
+<style>
+  .sub-row-actions .telegram-proxy-open {
+    align-self: center;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 520px) {
+    .sub-row:has(.telegram-proxy-open) {
+      flex-wrap: wrap;
+    }
+
+    .sub-row:has(.telegram-proxy-open) .sub-row-actions {
+      margin-inline-start: auto;
+    }
+  }
+</style>
+<script>
+  (() => {
+    const data = window.__SUB_PAGE_DATA__;
+    const root = document.getElementById('app');
+    if (!data?.enabled || !Array.isArray(data.links) || !root) return;
+
+    const telegramLinks = data.links.flatMap((link, index) =>
+      typeof link === 'string' && link.startsWith('tg://proxy?') ? [{ link, index }] : []
+    );
+    if (!telegramLinks.length) return;
+
+    const addTelegramActions = () => {
+      const configs = root.querySelector('.sub-configs-bar')?.parentElement;
+      const copyAllButton = configs?.querySelector('.sub-configs-bar button.ant-btn');
+      if (!copyAllButton) return;
+
+      const rows = configs.querySelectorAll(':scope > .sub-row');
+      if (rows.length !== data.links.length) return;
+
+      for (const { link, index } of telegramLinks) {
+        const row = rows[index];
+        if (row.querySelector('.ant-tag')?.textContent !== 'MTProto') continue;
+
+        const actions = row.querySelector('.sub-row-actions');
+        if (!actions || actions.querySelector('.telegram-proxy-open')) continue;
+
+        const action = document.createElement('a');
+        action.className = copyAllButton.className;
+        action.classList.add('telegram-proxy-open');
+        action.href = link;
+        action.lang = 'fa';
+        action.dir = 'rtl';
+        action.textContent = 'باز کردن در تلگرام';
+        actions.prepend(action);
+      }
+    };
+
+    new MutationObserver(addTelegramActions).observe(root, { childList: true, subtree: true });
+    addTelegramActions();
+  })();
+</script>

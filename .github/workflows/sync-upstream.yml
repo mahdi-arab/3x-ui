@@ -1,0 +1,216 @@
+name: Sync upstream 3x-ui
+
+on:
+  schedule:
+    - cron: "20 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out fork overlay
+        uses: actions/checkout@v7
+
+      - name: Resolve upstream release and overlay hash
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/MHSanaei/3x-ui/releases/latest --jq .tag_name)
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "unexpected upstream tag: $tag" >&2
+            exit 1
+          fi
+          overlay=$(find vpn-overlay .github/workflows/sync-upstream.yml -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "overlay=$overlay" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --json body,assets --jq '.body + "\n" + ([.assets[].name] | join(","))' > /tmp/release-view.txt 2>/dev/null; then
+            if grep -q "overlay=$overlay" /tmp/release-view.txt \
+              && grep -q "x-ui-linux-amd64.tar.gz" /tmp/release-view.txt \
+              && grep -q "x-ui-linux-amd64.tar.gz.sha256" /tmp/release-view.txt; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Release $tag already matches overlay $overlay"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check out upstream tag
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ steps.meta.outputs.tag }}" https://github.com/MHSanaei/3x-ui.git "$RUNNER_TEMP/src"
+
+      - name: Apply panel overlay
+        if: steps.meta.outputs.skip != 'true'
+        run: python3 vpn-overlay/apply.py "$RUNNER_TEMP/src"
+
+      - name: Set up Go
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ runner.temp }}/src/go.mod
+          check-latest: true
+
+      - name: Set up Node.js
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ runner.temp }}/src/.nvmrc
+
+      - name: Build frontend and patch subscription page
+        if: steps.meta.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/src/frontend
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          python3 "$GITHUB_WORKSPACE/vpn-overlay/patch_subpage.py" ../internal/web/dist/subpage.html "$GITHUB_WORKSPACE/vpn-overlay"
+          python3 "$GITHUB_WORKSPACE/vpn-overlay/check_dist.py" ../internal/web/dist
+
+      - name: Test subscription overlay
+        if: steps.meta.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/src
+        run: go test ./internal/sub -count=1 -timeout 180s
+
+      - name: Build linux amd64 release
+        if: steps.meta.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          set -euo pipefail
+          CURL_RETRY="--retry 5 --retry-all-errors --retry-delay 3"
+          fetch() { wget -q --tries=5 --waitretry=10 --retry-on-http-error=429,500,502,503 "$@"; }
+          xray_url=$(sed -n 's/.*Xray_URL="\(https:\/\/github.com\/XTLS\/Xray-core\/releases\/download\/v[^"]*\/\)".*/\1/p' .github/workflows/release.yml | head -n1)
+          if [[ -z "$xray_url" ]]; then
+            echo "could not read the Xray release URL from upstream release.yml" >&2
+            exit 1
+          fi
+          echo "Using $xray_url"
+
+          TARBALL_BASE="https://toolchains.bootlin.com/downloads/releases/toolchains/x86-64/tarballs/"
+          TARBALL_URL=$(curl -fsSL $CURL_RETRY "$TARBALL_BASE" | grep -oE 'x86-64--musl--stable-[^"]+\.tar\.xz' | sort -r | head -n1)
+          if [[ -z "$TARBALL_URL" ]]; then
+            echo "Failed to locate Bootlin musl toolchain" >&2
+            exit 1
+          fi
+          cd /tmp
+          curl -fL -sS $CURL_RETRY -o "$(basename "$TARBALL_URL")" "$TARBALL_BASE/$TARBALL_URL"
+          tar -xf "$(basename "$TARBALL_URL")"
+          TOOLCHAIN_DIR=$(find . -maxdepth 1 -type d -name 'x86-64--musl--stable-*' | head -n1)
+          export PATH="$(realpath "$TOOLCHAIN_DIR")/bin:$PATH"
+          export CC
+          CC=$(realpath "$(find "$TOOLCHAIN_DIR/bin" -name '*-gcc.br_real' -type f -executable | head -n1)")
+          if [[ -z "$CC" ]]; then
+            echo "No gcc.br_real found" >&2
+            exit 1
+          fi
+          cd "$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP/src"
+
+          export CGO_ENABLED=1
+          export GOOS=linux
+          export GOARCH=amd64
+          go build -buildvcs=false -ldflags "-w -s -linkmode external -extldflags '-static'" -o xui-release .
+          file xui-release
+          ldd xui-release || echo "Static binary confirmed"
+          if ! grep -a -q 'mahdi-arab/3x-ui' xui-release; then
+            echo "built panel does not contain the fork update URL" >&2
+            exit 1
+          fi
+          if grep -a -q 'raw.githubusercontent.com/MHSanaei/3x-ui/main/update.sh' xui-release; then
+            echo "built panel still downloads the official updater" >&2
+            exit 1
+          fi
+          if grep -a -q 'raw.githubusercontent.com/MHSanaei/sponsors' xui-release; then
+            echo "built panel still fetches the upstream sponsor feed" >&2
+            exit 1
+          fi
+
+          rm -rf x-ui
+          mkdir -p x-ui/bin x-ui/internal/web/dist
+          cp xui-release x-ui/x-ui
+          cp x-ui.service.debian x-ui.service.arch x-ui.service.rhel x-ui.sh x-ui/
+          cp internal/web/dist/subpage.html x-ui/internal/web/dist/subpage.html
+          cd x-ui/bin
+          fetch "${xray_url}Xray-linux-64.zip"
+          unzip -q Xray-linux-64.zip
+          rm -f Xray-linux-64.zip geoip.dat geosite.dat
+          fetch https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
+          fetch https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
+          fetch -O geoip_IR.dat https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat
+          fetch -O geosite_IR.dat https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat
+          fetch -O geoip_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat
+          fetch -O geosite_RU.dat https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat
+          mv xray xray-linux-amd64
+          MTG_MULTI_VER=$(curl -sf $CURL_RETRY -o /dev/null -w '%{redirect_url}' "https://github.com/mhsanaei/mtg-multi/releases/latest" | sed -n 's#.*/releases/tag/##p')
+          if [[ -z "$MTG_MULTI_VER" ]]; then
+            echo "could not resolve the latest mtg-multi release tag" >&2
+            exit 1
+          fi
+          echo "mtg=$MTG_MULTI_VER" >> "$GITHUB_ENV"
+          MTG_PKG="mtg-multi-${MTG_MULTI_VER#v}-linux-amd64"
+          curl -sfLRO $CURL_RETRY "https://github.com/mhsanaei/mtg-multi/releases/download/${MTG_MULTI_VER}/${MTG_PKG}.tar.gz"
+          tar -xzf "${MTG_PKG}.tar.gz"
+          mv "${MTG_PKG}/mtg-multi" mtg-linux-amd64
+          rm -rf "${MTG_PKG}" "${MTG_PKG}.tar.gz"
+          cd ../..
+          tar -zcf "x-ui-linux-amd64.tar.gz" x-ui
+          sha256sum x-ui-linux-amd64.tar.gz > x-ui-linux-amd64.tar.gz.sha256
+          tar -tzf x-ui-linux-amd64.tar.gz | grep -qx 'x-ui/internal/web/dist/subpage.html'
+          grep -q 'باز کردن در تلگرام' x-ui/internal/web/dist/subpage.html
+
+      - name: Refresh updater on main
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/src/update.sh" update.sh
+          cp "$RUNNER_TEMP/src/install.sh" install.sh
+          cp "$RUNNER_TEMP/src/x-ui.sh" x-ui.sh
+          if git diff --quiet -- update.sh install.sh x-ui.sh; then
+            echo "Updater scripts already match ${{ steps.meta.outputs.tag }}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update.sh install.sh x-ui.sh
+          git commit -m "Point panel updater at this fork for ${{ steps.meta.outputs.tag }}"
+          git push origin HEAD:main
+
+      - name: Publish fork release
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          overlay="${{ steps.meta.outputs.overlay }}"
+          notes=$(cat <<EOF
+          Fork build of upstream ${tag}.
+
+          upstream=${tag}
+          overlay=${overlay}
+          mtg=${mtg:-unknown}
+
+          Panel updates download this release. Telegram stays on the subscription page and is omitted from app subscriptions.
+          EOF
+          )
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "$notes" --latest
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" x-ui-linux-amd64.tar.gz x-ui-linux-amd64.tar.gz.sha256 --clobber
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --notes "$notes" --latest \
+              x-ui-linux-amd64.tar.gz x-ui-linux-amd64.tar.gz.sha256
+          fi

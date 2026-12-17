@@ -1,0 +1,19 @@
+@font-face {
+  font-family: Vazir;
+  src: url("__VAZIR_FONT_URL__") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+body,
+#app,
+#app :where(*):not(:where(pre, pre *, code, code *, .config-block-text, .config-block-text *)),
+body :is(.ant-modal, .ant-dropdown, .ant-popover) {
+  font-family: Vazir, system-ui, sans-serif !important;
+}
+
+body,
+body [class*="css-var-"] {
+  --ant-font-family: Vazir, system-ui, sans-serif !important;
+}
