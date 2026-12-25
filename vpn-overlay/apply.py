@@ -207,7 +207,19 @@ def main() -> None:
     controller_test = root / "internal/sub/controller_test.go"
 
     controller_text = read(controller)
-    if "strings.HasPrefix(sub, \"tg://proxy?\")" not in controller_text:
+    loon = "\t\tif loon {\n\t\t\tresult.WriteString(loonSubscription(subs))"
+    filtered = """\t\tfiltered := make([]string, 0, len(subs))
+\t\tfor _, sub := range subs {
+\t\t\tif !strings.HasPrefix(sub, "tg://proxy?") {
+\t\t\t\tfiltered = append(filtered, sub)
+\t\t\t}
+\t\t}
+\t\tsubs = filtered
+""" + loon
+    if loon in controller_text:
+        if filtered not in controller_text:
+            write(controller, replace_once(controller_text, loon, filtered, "Loon subscription filter"))
+    elif "strings.HasPrefix(sub, \"tg://proxy?\")" not in controller_text:
         controller_text = replace_once(controller_text, RAW_LOOP, RAW_LOOP_PATCHED, "raw subscription loop")
         write(controller, controller_text)
     elif RAW_LOOP_PATCHED not in controller_text:
