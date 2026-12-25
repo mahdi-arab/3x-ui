@@ -237,6 +237,22 @@ def main() -> None:
         test_text = replace_once(test_text, TEST_OLD, TEST_NEW, "raw fallback test")
         write(controller_test, test_text)
 
+    manual = root / "internal/sub/sub_page_manual_import_test.go"
+    if manual.exists():
+        source = read(manual)
+        anchor = '\t\t\tapp := requestSub(t, router, http.MethodGet, "/sub/"+subID, "device-one", "")'
+        expected = """\t\t\t// Only HTML clients receive Telegram links.
+\t\t\tvar vpnOnly []string
+\t\t\tfor _, link := range wantApp {
+\t\t\t\tif link != "tg://proxy" {
+\t\t\t\t\tvpnOnly = append(vpnOnly, link)
+\t\t\t\t}
+\t\t\t}
+\t\t\twantApp = vpnOnly
+""" + anchor
+        if expected not in source:
+            write(manual, replace_once(source, anchor, expected, "app subscription expectations"))
+
     for relative in (
         "update.sh",
         "install.sh",
