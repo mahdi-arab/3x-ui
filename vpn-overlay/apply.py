@@ -216,6 +216,10 @@ def main() -> None:
 \t\t}
 \t\tsubs = filtered
 """ + loon
+    # 3.13.5 moved rendering to a helper one indentation level up.
+    if loon not in controller_text:
+        loon = loon[1:].replace("\n\t", "\n")
+        filtered = filtered[1:].replace("\n\t", "\n")
     if loon in controller_text:
         if filtered not in controller_text:
             write(controller, replace_once(controller_text, loon, filtered, "Loon subscription filter"))
